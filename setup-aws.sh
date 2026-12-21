@@ -70,11 +70,25 @@ sub_aws() {
   AWS_ACCESS_KEY_ID="$SUB_KEY" AWS_SECRET_ACCESS_KEY="$SUB_SECRET" AWS_SESSION_TOKEN="$SUB_TOKEN" aws --region "$REGION" "$@"
 }
 
-VPC_ID=$(sub_aws ec2 describe-vpcs --filters "Name=is-default,Values=true" --query "Vpcs[0].VpcId" --output text)
+VPC_ID=""
+echo "Waiting for EC2 service activation in subaccount ${SUBACCOUNT_ID}..."
+for _ in $(seq 1 30); do
+  if VPC_ID=$(sub_aws ec2 describe-vpcs --filters "Name=is-default,Values=true" --query "Vpcs[0].VpcId" --output text 2>/dev/null) && [ -n "$VPC_ID" ] && [ "$VPC_ID" != "None" ]; then
+    break
+  fi
+  sleep 10
+done
+if [ -z "$VPC_ID" ] || [ "$VPC_ID" = "None" ]; then
+  echo "Default VPC not ready yet in ${SUBACCOUNT_ID}. Re-run with SUBACCOUNT_ID=${SUBACCOUNT_ID}." >&2
+  exit 1
+fi
 SUBNET_ID=$(sub_aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query "Subnets[0].SubnetId" --output text)
 
-SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242" --vpc-id "$VPC_ID" --query "GroupId" --output text)
-sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null
+SG_ID=$(sub_aws ec2 describe-security-groups --filters "Name=group-name,Values=nebula-lighthouse-sg" "Name=vpc-id,Values=${VPC_ID}" --query "SecurityGroups[0].GroupId" --output text 2>/dev/null || true)
+if [ -z "$SG_ID" ] || [ "$SG_ID" = "None" ]; then
+  SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242" --vpc-id "$VPC_ID" --query "GroupId" --output text)
+  sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null
+fi
 
 read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
 $(sub_aws ec2 allocate-address --domain vpc --query "[AllocationId,PublicIp]" --output text)
