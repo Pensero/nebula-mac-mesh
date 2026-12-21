@@ -1,41 +1,29 @@
 # nebula-mac-mesh
 
-Scripts to deploy an AWS Nebula P2P lighthouse (`t4g.nano`, UDP `4242`, no Tailscale, no Let's Encrypt) and run distributed `llama.cpp` RPC across Apple Silicon Macs.
+One-command distributed `llama.cpp` RPC across Apple Silicon Macs over your own AWS Nebula P2P lighthouse (`t4g.nano`, UDP `4242` + pinned-TLS enroll API on TCP `8443`, no Tailscale, no Let's Encrypt).
 
-## 1. Deploy the AWS subaccount and Nebula lighthouse
+Every script prints its planned actions, requires typing `yes` before running, and prints `[step/total]` progress.
 
-Run on your admin Mac (with AWS CLI authenticated to your Organizations + Route53 account and `brew install nebula`):
+## 1. Deploy the AWS lighthouse once (admin Mac)
 
 ```zsh
 curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/setup-aws.sh | ROOT_DOMAIN="example.com" ACCOUNT_EMAIL="aws+mesh@example.com" bash
 ```
 
-Optional overrides: `DOMAIN`, `REGION` (`eu-west-1`), `ACCOUNT_NAME` (`nebula-mesh`), `SUBACCOUNT_ID` (reuse an existing subaccount).
+This prints a single `MESH_JOIN` string (and saves it to `~/nebula-mesh/join.env`). Optional overrides: `DOMAIN`, `REGION` (`eu-west-1`), `ACCOUNT_NAME`, `SUBACCOUNT_ID` (reuse an existing subaccount).
 
-## 2. Generate a cert bundle for each Mac
+## 2. Run on any worker Mac (1 command)
+
+Enrolls the Mac, starts Nebula in the background, builds `ggml-rpc-server`, and registers as an online worker:
 
 ```zsh
-curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/add-mac.sh | NODE_NAME="mac1" NODE_IP="192.168.100.11/24" LIGHTHOUSE_IP="1.2.3.4" bash
+curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/worker.sh | MESH_JOIN="PASTE_MESH_JOIN" bash
 ```
 
-Copy `~/nebula-mesh/<NODE_NAME>` to `~/nebula-mesh/<NODE_NAME>` on the target Mac. Never copy `ca.key`.
+## 3. Run on the main Mac (1 command)
 
-## 3. Join the mesh on each Mac
-
-```zsh
-curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/join-mac.sh | NODE_NAME="mac1" bash
-```
-
-## 4. Run `llama.cpp` RPC across Macs
-
-On each worker Mac:
+Enrolls the Mac, starts Nebula in the background, auto-discovers all online workers, and starts `llama-server` on `http://127.0.0.1:8080`:
 
 ```zsh
-curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/run-worker.sh | bash
-```
-
-On the main Mac:
-
-```zsh
-curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/run-server.sh | MODEL_PATH="$HOME/models/model.gguf" WORKERS="192.168.100.12:50052" bash
+curl -fsSL https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main/server.sh | MESH_JOIN="PASTE_MESH_JOIN" MODEL_PATH="$HOME/models/model.gguf" bash
 ```

@@ -12,19 +12,21 @@ ACCOUNT_NAME="${ACCOUNT_NAME:-nebula-mesh}"
 MESH_NAME="${MESH_NAME:-nebula-mesh}"
 MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
 NEBULA_VERSION="${NEBULA_VERSION:-v1.12.0}"
+ENROLL_PORT="${ENROLL_PORT:-8443}"
+REPO_RAW_BASE="${REPO_RAW_BASE:-https://raw.githubusercontent.com/Pensero/nebula-mac-mesh/main}"
 
 echo "Planned actions:"
 echo "  1. Install nebula via Homebrew if nebula-cert is missing"
-echo "  2. Create or reuse Nebula CA in ${MESH_DIR} and sign lighthouse cert (192.168.100.1/24)"
+echo "  2. Create or reuse Nebula CA, lighthouse cert (192.168.100.1/24), TLS cert, and join token in ${MESH_DIR}"
 if [ -z "${SUBACCOUNT_ID:-}" ]; then
   echo "  3. Create AWS Organizations subaccount '${ACCOUNT_NAME}' (${ACCOUNT_EMAIL})"
 else
   echo "  3. Reuse existing AWS subaccount ${SUBACCOUNT_ID}"
 fi
 echo "  4. Assume OrganizationAccountAccessRole in ${REGION} and wait for default VPC"
-echo "  5. Create or reuse security group 'nebula-lighthouse-sg' (inbound UDP 4242 from 0.0.0.0/0)"
-echo "  6. Reuse or allocate 1 Elastic IP, replace any existing 'nebula-lighthouse' EC2, and launch 1 t4g.nano running Nebula ${NEBULA_VERSION}"
-echo "  7. Upsert Route53 A record ${DOMAIN} -> Elastic IP in hosted zone ${ROOT_DOMAIN}"
+echo "  5. Create or reuse security group 'nebula-lighthouse-sg' (inbound UDP 4242 + TCP ${ENROLL_PORT})"
+echo "  6. Reuse or allocate 1 Elastic IP, replace any existing 'nebula-lighthouse' EC2, and launch 1 t4g.nano running Nebula ${NEBULA_VERSION} + auto-enroll API"
+echo "  7. Upsert Route53 A record ${DOMAIN} -> Elastic IP in hosted zone ${ROOT_DOMAIN} and save MESH_JOIN to ${MESH_DIR}/join.env"
 echo ""
 printf "Type 'yes' to proceed: " > /dev/tty
 read -r CONFIRM < /dev/tty
@@ -33,7 +35,7 @@ if [ "$CONFIRM" != "yes" ]; then
   exit 1
 fi
 
-echo "[1/7] Checking dependencies (aws, nebula-cert, base64)..."
+echo "[1/7] Checking dependencies (aws, nebula-cert, openssl, base64)..."
 if ! command -v nebula-cert >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     brew install nebula
@@ -43,14 +45,14 @@ if ! command -v nebula-cert >/dev/null 2>&1; then
   fi
 fi
 
-for bin in aws nebula-cert base64; do
+for bin in aws nebula-cert openssl base64; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "Missing required command: $bin" >&2
     exit 1
   fi
 done
 
-echo "[2/7] Preparing Nebula CA and signing lighthouse cert in ${MESH_DIR}..."
+echo "[2/7] Preparing Nebula CA, lighthouse cert, TLS cert, and join token in ${MESH_DIR}..."
 mkdir -p "$MESH_DIR"
 cd "$MESH_DIR"
 if [ ! -f ca.crt ]; then
@@ -58,6 +60,19 @@ if [ ! -f ca.crt ]; then
 fi
 rm -f lighthouse.crt lighthouse.key
 nebula-cert sign -name "lighthouse" -ip "192.168.100.1/24"
+
+if [ ! -f enroll.crt ] || [ ! -f enroll.key ]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout enroll.key -out enroll.crt -days 3650 -subj "/CN=${DOMAIN}" 2>/dev/null
+  chmod 600 enroll.key
+fi
+TLS_PIN="sha256//$(openssl x509 -in enroll.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64)"
+
+if [ ! -f join_token ]; then
+  openssl rand -hex 24 > join_token
+  chmod 600 join_token
+fi
+JOIN_TOKEN=$(cat join_token)
 
 HOSTED_ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$ROOT_DOMAIN" --query "HostedZones[0].Id" --output text | sed 's|/hostedzone/||')
 if [ -z "$HOSTED_ZONE_ID" ] || [ "$HOSTED_ZONE_ID" = "None" ]; then
@@ -111,15 +126,16 @@ fi
 SUBNET_ID=$(sub_aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query "Subnets[0].SubnetId" --output text)
 echo "      Using VPC ${VPC_ID}, subnet ${SUBNET_ID}"
 
-echo "[5/7] Creating or reusing security group 'nebula-lighthouse-sg'..."
+echo "[5/7] Creating or reusing security group 'nebula-lighthouse-sg' (UDP 4242 + TCP ${ENROLL_PORT})..."
 SG_ID=$(sub_aws ec2 describe-security-groups --filters "Name=group-name,Values=nebula-lighthouse-sg" "Name=vpc-id,Values=${VPC_ID}" --query "SecurityGroups[0].GroupId" --output text 2>/dev/null || true)
 if [ -z "$SG_ID" ] || [ "$SG_ID" = "None" ]; then
-  SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242" --vpc-id "$VPC_ID" --query "GroupId" --output text)
-  sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null
+  SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242 and enroll TCP ${ENROLL_PORT}" --vpc-id "$VPC_ID" --query "GroupId" --output text)
 fi
+sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null 2>&1 || true
+sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port "$ENROLL_PORT" --cidr 0.0.0.0/0 > /dev/null 2>&1 || true
 echo "      Security group: ${SG_ID}"
 
-echo "[6/7] Preparing Elastic IP and launching t4g.nano with Nebula ${NEBULA_VERSION}..."
+echo "[6/7] Preparing Elastic IP and launching t4g.nano with Nebula ${NEBULA_VERSION} + auto-enroll API..."
 EIP_INFO=$(sub_aws ec2 describe-addresses --query "Addresses[0].[AllocationId,PublicIp]" --output text 2>/dev/null || true)
 if [ -n "$EIP_INFO" ] && [ "$EIP_INFO" != "None	None" ] && [ "$EIP_INFO" != "None" ]; then
   read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
@@ -157,8 +173,11 @@ fi
 AMI_ID=$(sub_aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id --query "Parameter.Value" --output text)
 
 CA_B64=$(base64 < "$MESH_DIR/ca.crt" | tr -d '\n')
+CA_KEY_B64=$(base64 < "$MESH_DIR/ca.key" | tr -d '\n')
 CERT_B64=$(base64 < "$MESH_DIR/lighthouse.crt" | tr -d '\n')
 KEY_B64=$(base64 < "$MESH_DIR/lighthouse.key" | tr -d '\n')
+ENROLL_CRT_B64=$(base64 < "$MESH_DIR/enroll.crt" | tr -d '\n')
+ENROLL_KEY_B64=$(base64 < "$MESH_DIR/enroll.key" | tr -d '\n')
 
 USERDATA_FILE=$(mktemp)
 trap 'rm -f "$USERDATA_FILE"' EXIT
@@ -170,11 +189,16 @@ curl -fsSL "https://github.com/slackhq/nebula/releases/download/${NEBULA_VERSION
 tar -xzf /tmp/nebula.tar.gz -C /usr/local/bin nebula nebula-cert
 chmod +x /usr/local/bin/nebula /usr/local/bin/nebula-cert
 rm -f /tmp/nebula.tar.gz
-mkdir -p /etc/nebula
+curl -fsSL "${REPO_RAW_BASE}/enroll-server.py" -o /usr/local/bin/nebula-enroll.py
+chmod +x /usr/local/bin/nebula-enroll.py
+mkdir -p /etc/nebula /var/lib/nebula-enroll
 echo "${CA_B64}" | base64 -d > /etc/nebula/ca.crt
+echo "${CA_KEY_B64}" | base64 -d > /etc/nebula/ca.key
 echo "${CERT_B64}" | base64 -d > /etc/nebula/host.crt
 echo "${KEY_B64}" | base64 -d > /etc/nebula/host.key
-chmod 600 /etc/nebula/host.key
+echo "${ENROLL_CRT_B64}" | base64 -d > /etc/nebula/enroll.crt
+echo "${ENROLL_KEY_B64}" | base64 -d > /etc/nebula/enroll.key
+chmod 600 /etc/nebula/ca.key /etc/nebula/host.key /etc/nebula/enroll.key
 cat <<NCONF > /etc/nebula/config.yml
 pki:
   ca: /etc/nebula/ca.crt
@@ -221,8 +245,25 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 UNIT
+cat <<EUNIT > /etc/systemd/system/nebula-enroll.service
+[Unit]
+Description=Nebula Auto-Enroll and Worker Discovery API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment="JOIN_TOKEN=${JOIN_TOKEN}"
+Environment="LIGHTHOUSE_IP=${EIP_PUBLIC}"
+Environment="ENROLL_PORT=${ENROLL_PORT}"
+ExecStart=/usr/bin/python3 /usr/local/bin/nebula-enroll.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EUNIT
 systemctl daemon-reload
-systemctl enable --now nebula-lighthouse
+systemctl enable --now nebula-lighthouse nebula-enroll
 USERDATA
 
 INSTANCE_ID=$(sub_aws ec2 run-instances \
@@ -241,7 +282,7 @@ sub_aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
 sub_aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC" --allow-reassociation > /dev/null
 echo "      Associated Elastic IP ${EIP_PUBLIC} with ${INSTANCE_ID}"
 
-echo "[7/7] Upserting Route53 A record ${DOMAIN} -> ${EIP_PUBLIC}..."
+echo "[7/7] Upserting Route53 A record ${DOMAIN} -> ${EIP_PUBLIC} and saving join config..."
 aws route53 change-resource-record-sets --hosted-zone-id "$HOSTED_ZONE_ID" --change-batch "{
   \"Changes\": [{
     \"Action\": \"UPSERT\",
@@ -254,8 +295,14 @@ aws route53 change-resource-record-sets --hosted-zone-id "$HOSTED_ZONE_ID" --cha
   }]
 }" > /dev/null
 
+MESH_JOIN="https://${DOMAIN}:${ENROLL_PORT}|${JOIN_TOKEN}|${TLS_PIN}"
+printf 'export MESH_JOIN="%s"\n' "$MESH_JOIN" > "${MESH_DIR}/join.env"
+chmod 600 "${MESH_DIR}/join.env"
+
 echo "DONE"
 echo "SUBACCOUNT_ID=${SUBACCOUNT_ID}"
 echo "INSTANCE_ID=${INSTANCE_ID}"
 echo "LIGHTHOUSE_IP=${EIP_PUBLIC}"
 echo "LIGHTHOUSE_DNS=${DOMAIN}"
+echo "MESH_JOIN=${MESH_JOIN}"
+echo "Saved to ${MESH_DIR}/join.env"
