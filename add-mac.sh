@@ -10,8 +10,12 @@ MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
 OUT_DIR="${MESH_DIR}/${NODE_NAME}"
 
 if ! command -v nebula-cert >/dev/null 2>&1; then
-  echo "Missing required command: nebula-cert (run: brew install nebula)" >&2
-  exit 1
+  if command -v brew >/dev/null 2>&1; then
+    brew install nebula
+  else
+    echo "Missing required command: nebula-cert (run: brew install nebula)" >&2
+    exit 1
+  fi
 fi
 
 if [ ! -f "${MESH_DIR}/ca.crt" ] || [ ! -f "${MESH_DIR}/ca.key" ]; then

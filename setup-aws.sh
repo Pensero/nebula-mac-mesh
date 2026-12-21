@@ -12,6 +12,15 @@ ACCOUNT_NAME="${ACCOUNT_NAME:-nebula-mesh}"
 MESH_NAME="${MESH_NAME:-nebula-mesh}"
 MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
 
+if ! command -v nebula-cert >/dev/null 2>&1; then
+  if command -v brew >/dev/null 2>&1; then
+    brew install nebula
+  else
+    echo "Missing required command: nebula-cert (install nebula first)" >&2
+    exit 1
+  fi
+fi
+
 for bin in aws nebula-cert base64; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "Missing required command: $bin" >&2
