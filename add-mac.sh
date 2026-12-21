@@ -65,7 +65,7 @@ punchy:
   respond: true
 tun:
   disabled: false
-  mtu: 1300
+  mtu: 1100
 logging:
   level: info
   format: text

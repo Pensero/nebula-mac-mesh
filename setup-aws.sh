@@ -193,7 +193,7 @@ punchy:
 tun:
   disabled: false
   dev: nebula1
-  mtu: 1300
+  mtu: 1100
 logging:
   level: info
   format: text
