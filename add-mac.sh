@@ -21,6 +21,7 @@ if [ "$CONFIRM" != "yes" ]; then
   exit 1
 fi
 
+echo "[1/3] Checking nebula-cert..."
 if ! command -v nebula-cert >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     brew install nebula
@@ -35,10 +36,13 @@ if [ ! -f "${MESH_DIR}/ca.crt" ] || [ ! -f "${MESH_DIR}/ca.key" ]; then
   exit 1
 fi
 
+echo "[2/3] Signing cert for '${NODE_NAME}' (${NODE_IP})..."
 mkdir -p "$OUT_DIR"
 cd "$MESH_DIR"
 rm -f "${OUT_DIR}/host.crt" "${OUT_DIR}/host.key"
 nebula-cert sign -name "$NODE_NAME" -ip "$NODE_IP" -out-crt "${OUT_DIR}/host.crt" -out-key "${OUT_DIR}/host.key"
+
+echo "[3/3] Writing ca.crt and config.yml to ${OUT_DIR}..."
 cp "${MESH_DIR}/ca.crt" "${OUT_DIR}/ca.crt"
 
 cat <<NCONF > "${OUT_DIR}/config.yml"
@@ -76,5 +80,6 @@ firewall:
       host: any
 NCONF
 
+echo "DONE"
 echo "Bundle ready at: ${OUT_DIR}"
 echo "Copy ${OUT_DIR} to ~/nebula-mesh/${NODE_NAME} on the target Mac."

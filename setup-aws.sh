@@ -32,6 +32,7 @@ if [ "$CONFIRM" != "yes" ]; then
   exit 1
 fi
 
+echo "[1/7] Checking dependencies (aws, nebula-cert, base64)..."
 if ! command -v nebula-cert >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     brew install nebula
@@ -48,6 +49,7 @@ for bin in aws nebula-cert base64; do
   fi
 done
 
+echo "[2/7] Preparing Nebula CA and signing lighthouse cert in ${MESH_DIR}..."
 mkdir -p "$MESH_DIR"
 cd "$MESH_DIR"
 if [ ! -f ca.crt ]; then
@@ -63,8 +65,9 @@ if [ -z "$HOSTED_ZONE_ID" ] || [ "$HOSTED_ZONE_ID" = "None" ]; then
 fi
 
 if [ -z "${SUBACCOUNT_ID:-}" ]; then
+  echo "[3/7] Creating AWS subaccount '${ACCOUNT_NAME}' (${ACCOUNT_EMAIL})..."
   REQ_ID=$(aws organizations create-account --email "$ACCOUNT_EMAIL" --account-name "$ACCOUNT_NAME" --query "CreateAccountStatus.Id" --output text)
-  echo "Creating subaccount ($REQ_ID)..."
+  echo "      Request ID: ${REQ_ID}"
 
   while true; do
     STATE=$(aws organizations describe-create-account-status --create-account-request-id "$REQ_ID" --query "CreateAccountStatus.State" --output text)
@@ -78,10 +81,13 @@ if [ -z "${SUBACCOUNT_ID:-}" ]; then
   done
 
   SUBACCOUNT_ID=$(aws organizations describe-create-account-status --create-account-request-id "$REQ_ID" --query "CreateAccountStatus.AccountId" --output text)
-  echo "Created subaccount: $SUBACCOUNT_ID"
+  echo "      Created subaccount: ${SUBACCOUNT_ID}"
   sleep 10
+else
+  echo "[3/7] Reusing existing AWS subaccount ${SUBACCOUNT_ID}..."
 fi
 
+echo "[4/7] Assuming OrganizationAccountAccessRole and waiting for default VPC in ${REGION}..."
 read -r SUB_KEY SUB_SECRET SUB_TOKEN <<EOF_CREDS
 $(aws sts assume-role --role-arn "arn:aws:iam::${SUBACCOUNT_ID}:role/OrganizationAccountAccessRole" --role-session-name nebula-setup --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]" --output text)
 EOF_CREDS
@@ -91,7 +97,6 @@ sub_aws() {
 }
 
 VPC_ID=""
-echo "Waiting for EC2 service activation in subaccount ${SUBACCOUNT_ID}..."
 for _ in $(seq 1 30); do
   if VPC_ID=$(sub_aws ec2 describe-vpcs --filters "Name=is-default,Values=true" --query "Vpcs[0].VpcId" --output text 2>/dev/null) && [ -n "$VPC_ID" ] && [ "$VPC_ID" != "None" ]; then
     break
@@ -103,13 +108,17 @@ if [ -z "$VPC_ID" ] || [ "$VPC_ID" = "None" ]; then
   exit 1
 fi
 SUBNET_ID=$(sub_aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query "Subnets[0].SubnetId" --output text)
+echo "      Using VPC ${VPC_ID}, subnet ${SUBNET_ID}"
 
+echo "[5/7] Creating or reusing security group 'nebula-lighthouse-sg'..."
 SG_ID=$(sub_aws ec2 describe-security-groups --filters "Name=group-name,Values=nebula-lighthouse-sg" "Name=vpc-id,Values=${VPC_ID}" --query "SecurityGroups[0].GroupId" --output text 2>/dev/null || true)
 if [ -z "$SG_ID" ] || [ "$SG_ID" = "None" ]; then
   SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242" --vpc-id "$VPC_ID" --query "GroupId" --output text)
   sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null
 fi
+echo "      Security group: ${SG_ID}"
 
+echo "[6/7] Allocating Elastic IP and launching t4g.nano Nebula lighthouse EC2..."
 read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
 $(sub_aws ec2 allocate-address --domain vpc --query "[AllocationId,PublicIp]" --output text)
 EOF_EIP
@@ -194,9 +203,12 @@ INSTANCE_ID=$(sub_aws ec2 run-instances \
   --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=nebula-lighthouse}]' \
   --query "Instances[0].InstanceId" --output text)
 
+echo "      Waiting for EC2 ${INSTANCE_ID} to reach running state..."
 sub_aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
 sub_aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC" > /dev/null
+echo "      Associated Elastic IP ${EIP_PUBLIC} with ${INSTANCE_ID}"
 
+echo "[7/7] Upserting Route53 A record ${DOMAIN} -> ${EIP_PUBLIC}..."
 aws route53 change-resource-record-sets --hosted-zone-id "$HOSTED_ZONE_ID" --change-batch "{
   \"Changes\": [{
     \"Action\": \"UPSERT\",

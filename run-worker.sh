@@ -26,12 +26,15 @@ if [ "$CONFIRM" != "yes" ]; then
 fi
 
 if [ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]; then
+  echo "[1/2] Cloning and building llama.cpp (Metal + RPC) in ${LLAMA_DIR}..."
   if [ ! -d "${LLAMA_DIR}/.git" ]; then
     git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
   fi
   cmake -B "${LLAMA_DIR}/build" -S "$LLAMA_DIR" -DGGML_METAL=ON -DGGML_RPC=ON
   cmake --build "${LLAMA_DIR}/build" --config Release -j --target rpc-server llama-server
+else
+  echo "[1/2] Reusing existing rpc-server binary in ${LLAMA_DIR}/build/bin/rpc-server..."
 fi
 
-echo "Starting rpc-server on ${BIND_IP}:${PORT}"
+echo "[2/2] Starting rpc-server on ${BIND_IP}:${PORT}..."
 exec caffeinate -i "${LLAMA_DIR}/build/bin/rpc-server" -H "$BIND_IP" -p "$PORT"
