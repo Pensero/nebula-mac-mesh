@@ -33,7 +33,15 @@ if [ "$CONFIRM" != "yes" ]; then
 fi
 
 if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
-  echo "[1/2] Cloning and building llama.cpp (Metal + RPC) in ${LLAMA_DIR}..."
+  echo "[1/2] Installing cmake (if missing) and building llama.cpp (Metal + RPC) in ${LLAMA_DIR}..."
+  if ! command -v cmake >/dev/null 2>&1; then
+    if command -v brew >/dev/null 2>&1; then
+      brew install cmake
+    else
+      echo "Missing required command: cmake" >&2
+      exit 1
+    fi
+  fi
   if [ ! -d "${LLAMA_DIR}/.git" ]; then
     git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
   fi
