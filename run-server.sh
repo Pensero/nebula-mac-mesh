@@ -42,9 +42,19 @@ if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
       exit 1
     fi
   fi
+  if ! make --version >/dev/null 2>&1; then
+    if [ -d "/Library/Developer/CommandLineTools" ]; then
+      echo "      Switching build tools to /Library/Developer/CommandLineTools..."
+      export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
+    else
+      echo "Working Xcode Command Line Tools not found. Run: xcode-select --install" >&2
+      exit 1
+    fi
+  fi
   if [ ! -d "${LLAMA_DIR}/.git" ]; then
     git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
   fi
+  rm -rf "${LLAMA_DIR}/build"
   cmake -B "${LLAMA_DIR}/build" -S "$LLAMA_DIR" -DGGML_METAL=ON -DGGML_RPC=ON
   cmake --build "${LLAMA_DIR}/build" --config Release -j --target rpc-server llama-server
 else
