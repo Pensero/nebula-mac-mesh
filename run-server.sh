@@ -56,7 +56,7 @@ if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
   fi
   rm -rf "${LLAMA_DIR}/build"
   cmake -B "${LLAMA_DIR}/build" -S "$LLAMA_DIR" -DGGML_METAL=ON -DGGML_RPC=ON
-  cmake --build "${LLAMA_DIR}/build" --config Release -j --target rpc-server llama-server
+  cmake --build "${LLAMA_DIR}/build" --config Release -j --target ggml-rpc-server llama-server
 else
   echo "[1/2] Reusing existing llama-server binary in ${LLAMA_DIR}/build/bin/llama-server..."
 fi
