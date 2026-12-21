@@ -3,6 +3,27 @@ set -euo pipefail
 
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 PORT="${PORT:-50052}"
+BIND_IP="${BIND_IP:-$(ifconfig | awk '/inet 192\.168\.100\./ {print $2; exit}')}"
+
+if [ -z "$BIND_IP" ]; then
+  echo "No 192.168.100.x Nebula IP found. Start Nebula first or pass BIND_IP=..." >&2
+  exit 1
+fi
+
+echo "Planned actions:"
+if [ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]; then
+  echo "  1. Clone and build llama.cpp (Metal + RPC) in ${LLAMA_DIR}"
+else
+  echo "  1. Reuse existing rpc-server binary in ${LLAMA_DIR}/build/bin/rpc-server"
+fi
+echo "  2. Start rpc-server under caffeinate on ${BIND_IP}:${PORT}"
+echo ""
+printf "Type 'yes' to proceed: " > /dev/tty
+read -r CONFIRM < /dev/tty
+if [ "$CONFIRM" != "yes" ]; then
+  echo "Aborted. No changes were made."
+  exit 1
+fi
 
 if [ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]; then
   if [ ! -d "${LLAMA_DIR}/.git" ]; then
@@ -10,12 +31,6 @@ if [ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]; then
   fi
   cmake -B "${LLAMA_DIR}/build" -S "$LLAMA_DIR" -DGGML_METAL=ON -DGGML_RPC=ON
   cmake --build "${LLAMA_DIR}/build" --config Release -j --target rpc-server llama-server
-fi
-
-BIND_IP="${BIND_IP:-$(ifconfig | awk '/inet 192\.168\.100\./ {print $2; exit}')}"
-if [ -z "$BIND_IP" ]; then
-  echo "No 192.168.100.x Nebula IP found. Start Nebula first or pass BIND_IP=..." >&2
-  exit 1
 fi
 
 echo "Starting rpc-server on ${BIND_IP}:${PORT}"

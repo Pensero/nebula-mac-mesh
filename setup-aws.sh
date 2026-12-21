@@ -12,6 +12,26 @@ ACCOUNT_NAME="${ACCOUNT_NAME:-nebula-mesh}"
 MESH_NAME="${MESH_NAME:-nebula-mesh}"
 MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
 
+echo "Planned actions:"
+echo "  1. Install nebula via Homebrew if nebula-cert is missing"
+echo "  2. Create or reuse Nebula CA in ${MESH_DIR} and sign lighthouse cert (192.168.100.1/24)"
+if [ -z "${SUBACCOUNT_ID:-}" ]; then
+  echo "  3. Create AWS Organizations subaccount '${ACCOUNT_NAME}' (${ACCOUNT_EMAIL})"
+else
+  echo "  3. Reuse existing AWS subaccount ${SUBACCOUNT_ID}"
+fi
+echo "  4. Assume OrganizationAccountAccessRole in ${REGION} and wait for default VPC"
+echo "  5. Create or reuse security group 'nebula-lighthouse-sg' (inbound UDP 4242 from 0.0.0.0/0)"
+echo "  6. Allocate 1 Elastic IP and launch 1 t4g.nano Ubuntu 24.04 ARM64 EC2 running Nebula lighthouse"
+echo "  7. Upsert Route53 A record ${DOMAIN} -> Elastic IP in hosted zone ${ROOT_DOMAIN}"
+echo ""
+printf "Type 'yes' to proceed: " > /dev/tty
+read -r CONFIRM < /dev/tty
+if [ "$CONFIRM" != "yes" ]; then
+  echo "Aborted. No changes were made."
+  exit 1
+fi
+
 if ! command -v nebula-cert >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     brew install nebula

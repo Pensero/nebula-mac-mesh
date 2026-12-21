@@ -17,6 +17,21 @@ PORT="${PORT:-8080}"
 CTX_SIZE="${CTX_SIZE:-8192}"
 NGL="${NGL:-99}"
 
+echo "Planned actions:"
+if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
+  echo "  1. Clone and build llama.cpp (Metal + RPC) in ${LLAMA_DIR}"
+else
+  echo "  1. Reuse existing llama-server binary in ${LLAMA_DIR}/build/bin/llama-server"
+fi
+echo "  2. Start llama-server on http://${HOST}:${PORT} using ${MODEL_PATH} across workers: ${WORKERS}"
+echo ""
+printf "Type 'yes' to proceed: " > /dev/tty
+read -r CONFIRM < /dev/tty
+if [ "$CONFIRM" != "yes" ]; then
+  echo "Aborted. No changes were made."
+  exit 1
+fi
+
 if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
   if [ ! -d "${LLAMA_DIR}/.git" ]; then
     git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"

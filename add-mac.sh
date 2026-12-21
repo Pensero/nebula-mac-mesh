@@ -9,6 +9,18 @@ fi
 MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
 OUT_DIR="${MESH_DIR}/${NODE_NAME}"
 
+echo "Planned actions:"
+echo "  1. Install nebula via Homebrew if nebula-cert is missing"
+echo "  2. Sign Nebula cert for '${NODE_NAME}' (${NODE_IP}) using CA in ${MESH_DIR}"
+echo "  3. Write ca.crt, host.crt, host.key, and config.yml (lighthouse ${LIGHTHOUSE_IP}:4242) to ${OUT_DIR}"
+echo ""
+printf "Type 'yes' to proceed: " > /dev/tty
+read -r CONFIRM < /dev/tty
+if [ "$CONFIRM" != "yes" ]; then
+  echo "Aborted. No changes were made."
+  exit 1
+fi
+
 if ! command -v nebula-cert >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     brew install nebula
