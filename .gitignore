@@ -1,0 +1,7 @@
+*.crt
+*.key
+*.pem
+config.yml
+.env
+.DS_Store
+nebula-mesh/

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -z "${MODEL_PATH:-}" ] || [ -z "${WORKERS:-}" ]; then
+  echo "Usage: MODEL_PATH=\$HOME/models/model.gguf WORKERS=192.168.100.12:50052 [PORT=8080] [CTX_SIZE=8192] [NGL=99] $0" >&2
+  exit 1
+fi
+
+if [ ! -f "$MODEL_PATH" ]; then
+  echo "Model file not found: $MODEL_PATH" >&2
+  exit 1
+fi
+
+LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8080}"
+CTX_SIZE="${CTX_SIZE:-8192}"
+NGL="${NGL:-99}"
+
+if [ ! -x "${LLAMA_DIR}/build/bin/llama-server" ]; then
+  if [ ! -d "${LLAMA_DIR}/.git" ]; then
+    git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+  fi
+  cmake -B "${LLAMA_DIR}/build" -S "$LLAMA_DIR" -DGGML_METAL=ON -DGGML_RPC=ON
+  cmake --build "${LLAMA_DIR}/build" --config Release -j --target rpc-server llama-server
+fi
+
+echo "Starting llama-server on http://${HOST}:${PORT} with workers: ${WORKERS}"
+exec caffeinate -i "${LLAMA_DIR}/build/bin/llama-server" \
+  -m "$MODEL_PATH" \
+  --rpc "$WORKERS" \
+  -ngl "$NGL" \
+  -c "$CTX_SIZE" \
+  --host "$HOST" \
+  --port "$PORT"

@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -z "${ROOT_DOMAIN:-}" ] || [ -z "${ACCOUNT_EMAIL:-}" ]; then
+  echo "Usage: ROOT_DOMAIN=example.com ACCOUNT_EMAIL=aws+mesh@example.com [DOMAIN=mesh.example.com] [REGION=eu-west-1] [ACCOUNT_NAME=nebula-mesh] [SUBACCOUNT_ID=...] $0" >&2
+  exit 1
+fi
+
+DOMAIN="${DOMAIN:-mesh.${ROOT_DOMAIN}}"
+REGION="${REGION:-eu-west-1}"
+ACCOUNT_NAME="${ACCOUNT_NAME:-nebula-mesh}"
+MESH_NAME="${MESH_NAME:-nebula-mesh}"
+MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
+
+for bin in aws nebula-cert base64; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "Missing required command: $bin" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$MESH_DIR"
+cd "$MESH_DIR"
+if [ ! -f ca.crt ]; then
+  nebula-cert ca -name "$MESH_NAME"
+fi
+rm -f lighthouse.crt lighthouse.key
+nebula-cert sign -name "lighthouse" -ip "192.168.100.1/24"
+
+HOSTED_ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$ROOT_DOMAIN" --query "HostedZones[0].Id" --output text | sed 's|/hostedzone/||')
+if [ -z "$HOSTED_ZONE_ID" ] || [ "$HOSTED_ZONE_ID" = "None" ]; then
+  echo "Route53 hosted zone not found for $ROOT_DOMAIN" >&2
+  exit 1
+fi
+
+if [ -z "${SUBACCOUNT_ID:-}" ]; then
+  REQ_ID=$(aws organizations create-account --email "$ACCOUNT_EMAIL" --account-name "$ACCOUNT_NAME" --query "CreateAccountStatus.Id" --output text)
+  echo "Creating subaccount ($REQ_ID)..."
+
+  while true; do
+    STATE=$(aws organizations describe-create-account-status --create-account-request-id "$REQ_ID" --query "CreateAccountStatus.State" --output text)
+    if [ "$STATE" = "SUCCEEDED" ]; then
+      break
+    elif [ "$STATE" = "FAILED" ]; then
+      aws organizations describe-create-account-status --create-account-request-id "$REQ_ID" >&2
+      exit 1
+    fi
+    sleep 5
+  done
+
+  SUBACCOUNT_ID=$(aws organizations describe-create-account-status --create-account-request-id "$REQ_ID" --query "CreateAccountStatus.AccountId" --output text)
+  echo "Created subaccount: $SUBACCOUNT_ID"
+  sleep 10
+fi
+
+read -r SUB_KEY SUB_SECRET SUB_TOKEN <<EOF_CREDS
+$(aws sts assume-role --role-arn "arn:aws:iam::${SUBACCOUNT_ID}:role/OrganizationAccountAccessRole" --role-session-name nebula-setup --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]" --output text)
+EOF_CREDS
+
+sub_aws() {
+  AWS_ACCESS_KEY_ID="$SUB_KEY" AWS_SECRET_ACCESS_KEY="$SUB_SECRET" AWS_SESSION_TOKEN="$SUB_TOKEN" aws --region "$REGION" "$@"
+}
+
+VPC_ID=$(sub_aws ec2 describe-vpcs --filters "Name=is-default,Values=true" --query "Vpcs[0].VpcId" --output text)
+SUBNET_ID=$(sub_aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query "Subnets[0].SubnetId" --output text)
+
+SG_ID=$(sub_aws ec2 create-security-group --group-name nebula-lighthouse-sg --description "Nebula UDP 4242" --vpc-id "$VPC_ID" --query "GroupId" --output text)
+sub_aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 4242 --cidr 0.0.0.0/0 > /dev/null
+
+read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
+$(sub_aws ec2 allocate-address --domain vpc --query "[AllocationId,PublicIp]" --output text)
+EOF_EIP
+
+AMI_ID=$(sub_aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id --query "Parameter.Value" --output text)
+
+CA_B64=$(base64 < "$MESH_DIR/ca.crt" | tr -d '\n')
+CERT_B64=$(base64 < "$MESH_DIR/lighthouse.crt" | tr -d '\n')
+KEY_B64=$(base64 < "$MESH_DIR/lighthouse.key" | tr -d '\n')
+
+USERDATA_FILE=$(mktemp)
+trap 'rm -f "$USERDATA_FILE"' EXIT
+
+cat <<USERDATA > "$USERDATA_FILE"
+#!/bin/bash
+set -euo pipefail
+apt-get update
+apt-get install -y nebula
+mkdir -p /etc/nebula
+echo "${CA_B64}" | base64 -d > /etc/nebula/ca.crt
+echo "${CERT_B64}" | base64 -d > /etc/nebula/host.crt
+echo "${KEY_B64}" | base64 -d > /etc/nebula/host.key
+chmod 600 /etc/nebula/host.key
+cat <<NCONF > /etc/nebula/config.yml
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/host.crt
+  key: /etc/nebula/host.key
+static_host_map: {}
+lighthouse:
+  am_lighthouse: true
+  interval: 60
+listen:
+  host: 0.0.0.0
+  port: 4242
+punchy:
+  punch: true
+  respond: true
+tun:
+  disabled: false
+  dev: nebula1
+  mtu: 1300
+logging:
+  level: info
+  format: text
+firewall:
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+NCONF
+NEBULA_BIN=\$(command -v nebula)
+cat <<UNIT > /etc/systemd/system/nebula-lighthouse.service
+[Unit]
+Description=Nebula Lighthouse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=\${NEBULA_BIN} -config /etc/nebula/config.yml
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now nebula-lighthouse
+USERDATA
+
+INSTANCE_ID=$(sub_aws ec2 run-instances \
+  --image-id "$AMI_ID" \
+  --instance-type t4g.nano \
+  --subnet-id "$SUBNET_ID" \
+  --security-group-ids "$SG_ID" \
+  --associate-public-ip-address \
+  --user-data "file://${USERDATA_FILE}" \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=nebula-lighthouse}]' \
+  --query "Instances[0].InstanceId" --output text)
+
+sub_aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+sub_aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC" > /dev/null
+
+aws route53 change-resource-record-sets --hosted-zone-id "$HOSTED_ZONE_ID" --change-batch "{
+  \"Changes\": [{
+    \"Action\": \"UPSERT\",
+    \"ResourceRecordSet\": {
+      \"Name\": \"${DOMAIN}\",
+      \"Type\": \"A\",
+      \"TTL\": 60,
+      \"ResourceRecords\": [{\"Value\": \"${EIP_PUBLIC}\"}]
+    }
+  }]
+}" > /dev/null
+
+echo "DONE"
+echo "SUBACCOUNT_ID=${SUBACCOUNT_ID}"
+echo "INSTANCE_ID=${INSTANCE_ID}"
+echo "LIGHTHOUSE_IP=${EIP_PUBLIC}"
+echo "LIGHTHOUSE_DNS=${DOMAIN}"
