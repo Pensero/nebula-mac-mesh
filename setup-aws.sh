@@ -11,6 +11,7 @@ REGION="${REGION:-eu-west-1}"
 ACCOUNT_NAME="${ACCOUNT_NAME:-nebula-mesh}"
 MESH_NAME="${MESH_NAME:-nebula-mesh}"
 MESH_DIR="${MESH_DIR:-$HOME/nebula-mesh}"
+NEBULA_VERSION="${NEBULA_VERSION:-v1.12.0}"
 
 echo "Planned actions:"
 echo "  1. Install nebula via Homebrew if nebula-cert is missing"
@@ -22,7 +23,7 @@ else
 fi
 echo "  4. Assume OrganizationAccountAccessRole in ${REGION} and wait for default VPC"
 echo "  5. Create or reuse security group 'nebula-lighthouse-sg' (inbound UDP 4242 from 0.0.0.0/0)"
-echo "  6. Allocate 1 Elastic IP and launch 1 t4g.nano Ubuntu 24.04 ARM64 EC2 running Nebula lighthouse"
+echo "  6. Reuse or allocate 1 Elastic IP, replace any existing 'nebula-lighthouse' EC2, and launch 1 t4g.nano running Nebula ${NEBULA_VERSION}"
 echo "  7. Upsert Route53 A record ${DOMAIN} -> Elastic IP in hosted zone ${ROOT_DOMAIN}"
 echo ""
 printf "Type 'yes' to proceed: " > /dev/tty
@@ -118,10 +119,40 @@ if [ -z "$SG_ID" ] || [ "$SG_ID" = "None" ]; then
 fi
 echo "      Security group: ${SG_ID}"
 
-echo "[6/7] Allocating Elastic IP and launching t4g.nano Nebula lighthouse EC2..."
-read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
+echo "[6/7] Preparing Elastic IP and launching t4g.nano with Nebula ${NEBULA_VERSION}..."
+EIP_INFO=$(sub_aws ec2 describe-addresses --query "Addresses[0].[AllocationId,PublicIp]" --output text 2>/dev/null || true)
+if [ -n "$EIP_INFO" ] && [ "$EIP_INFO" != "None	None" ] && [ "$EIP_INFO" != "None" ]; then
+  read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
+${EIP_INFO}
+EOF_EIP
+  echo "      Reusing existing Elastic IP: ${EIP_PUBLIC}"
+else
+  read -r EIP_ALLOC EIP_PUBLIC <<EOF_EIP
 $(sub_aws ec2 allocate-address --domain vpc --query "[AllocationId,PublicIp]" --output text)
 EOF_EIP
+  echo "      Allocated Elastic IP: ${EIP_PUBLIC}"
+fi
+
+OLD_INSTANCES=$(sub_aws ec2 describe-instances --filters "Name=tag:Name,Values=nebula-lighthouse" "Name=instance-state-name,Values=running,pending,stopped" --query "Reservations[].Instances[].InstanceId" --output text 2>/dev/null || true)
+if [ -n "$OLD_INSTANCES" ] && [ "$OLD_INSTANCES" != "None" ]; then
+  echo "      Terminating previous lighthouse instance(s): ${OLD_INSTANCES}"
+  sub_aws ec2 terminate-instances --instance-ids $OLD_INSTANCES > /dev/null
+fi
+
+if ! sub_aws iam get-instance-profile --instance-profile-name nebula-lighthouse-profile >/dev/null 2>&1; then
+  sub_aws iam create-role --role-name nebula-lighthouse-role --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "ec2.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }' > /dev/null 2>&1 || true
+  sub_aws iam attach-role-policy --role-name nebula-lighthouse-role --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore || true
+  sub_aws iam create-instance-profile --instance-profile-name nebula-lighthouse-profile > /dev/null
+  sub_aws iam add-role-to-instance-profile --instance-profile-name nebula-lighthouse-profile --role-name nebula-lighthouse-role
+  sleep 10
+fi
 
 AMI_ID=$(sub_aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id --query "Parameter.Value" --output text)
 
@@ -135,8 +166,10 @@ trap 'rm -f "$USERDATA_FILE"' EXIT
 cat <<USERDATA > "$USERDATA_FILE"
 #!/bin/bash
 set -euo pipefail
-apt-get update
-apt-get install -y nebula
+curl -fsSL "https://github.com/slackhq/nebula/releases/download/${NEBULA_VERSION}/nebula-linux-arm64.tar.gz" -o /tmp/nebula.tar.gz
+tar -xzf /tmp/nebula.tar.gz -C /usr/local/bin nebula nebula-cert
+chmod +x /usr/local/bin/nebula /usr/local/bin/nebula-cert
+rm -f /tmp/nebula.tar.gz
 mkdir -p /etc/nebula
 echo "${CA_B64}" | base64 -d > /etc/nebula/ca.crt
 echo "${CERT_B64}" | base64 -d > /etc/nebula/host.crt
@@ -174,7 +207,6 @@ firewall:
       proto: icmp
       host: any
 NCONF
-NEBULA_BIN=\$(command -v nebula)
 cat <<UNIT > /etc/systemd/system/nebula-lighthouse.service
 [Unit]
 Description=Nebula Lighthouse
@@ -182,7 +214,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=\${NEBULA_BIN} -config /etc/nebula/config.yml
+ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
 Restart=always
 RestartSec=3
 
@@ -198,6 +230,7 @@ INSTANCE_ID=$(sub_aws ec2 run-instances \
   --instance-type t4g.nano \
   --subnet-id "$SUBNET_ID" \
   --security-group-ids "$SG_ID" \
+  --iam-instance-profile Name=nebula-lighthouse-profile \
   --associate-public-ip-address \
   --user-data "file://${USERDATA_FILE}" \
   --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=nebula-lighthouse}]' \
@@ -205,7 +238,7 @@ INSTANCE_ID=$(sub_aws ec2 run-instances \
 
 echo "      Waiting for EC2 ${INSTANCE_ID} to reach running state..."
 sub_aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
-sub_aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC" > /dev/null
+sub_aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC" --allow-reassociation > /dev/null
 echo "      Associated Elastic IP ${EIP_PUBLIC} with ${INSTANCE_ID}"
 
 echo "[7/7] Upserting Route53 A record ${DOMAIN} -> ${EIP_PUBLIC}..."
